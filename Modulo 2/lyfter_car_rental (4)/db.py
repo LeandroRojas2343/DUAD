@@ -5,6 +5,7 @@ Usa psycopg2 con un connection pool contra PostgreSQL.
 """
 
 import os
+from contextlib import contextmanager
 import psycopg2
 from psycopg2 import pool
 from psycopg2.extras import RealDictCursor
@@ -38,24 +39,18 @@ def put_conn(conn):
     _pool.putconn(conn)
 
 
-def run_query(query, params=None, fetch=True, fetch_one=False):
+@contextmanager
+def transaction():
     """
-    Ejecuta una query parametrizada (protegida contra SQL injection).
-    fetch=True  -> devuelve filas (SELECT / RETURNING)
-    fetch=False -> solo ejecuta (INSERT/UPDATE sin RETURNING)
+    Entrega un cursor dentro de una transaccion: hace commit si el bloque
+    termina bien y rollback si algo falla. Sirve para que varias queries
+    se apliquen juntas o no se aplique ninguna.
     """
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(query, params or ())
-            if fetch:
-                rows = cur.fetchall()
-                conn.commit()
-                if fetch_one:
-                    return rows[0] if rows else None
-                return rows
-            conn.commit()
-            return None
+            yield cur
+        conn.commit()
     except Exception:
         conn.rollback()
         raise
@@ -63,33 +58,38 @@ def run_query(query, params=None, fetch=True, fetch_one=False):
         put_conn(conn)
 
 
-# -------------------------------------------------------------------
-# Whitelists de columnas filtrables por tabla (Tarea 3 - Listados)
-# Solo se permite filtrar por columnas reales de cada tabla, para
-# evitar SQL injection via nombres de columna arbitrarios.
-# -------------------------------------------------------------------
-FILTERABLE_COLUMNS = {
-    "users": {"user_id", "full_name", "email", "username", "status", "birth_date"},
-    "cars": {"car_id", "brand", "model", "manufacture_year", "status"},
-    "rentals": {"rental_id", "user_id", "car_id", "status", "rental_date", "return_date"},
-}
+def run_query(query, params=None, fetch=True, fetch_one=False):
+    """
+    Ejecuta una query parametrizada (protegida contra SQL injection).
+    fetch=True  -> devuelve filas (SELECT / RETURNING)
+    fetch=False -> solo ejecuta (INSERT/UPDATE sin RETURNING)
+    """
+    with transaction() as cur:
+        cur.execute(query, params or ())
+        if not fetch:
+            return None
+        rows = cur.fetchall()
+        if fetch_one:
+            return rows[0] if rows else None
+        return rows
 
 
-def build_filtered_select(table, filters: dict, order_by=None, select_columns="*"):
+def build_filtered_select(table, filters: dict, allowed_columns, order_by=None,
+                          select_columns="*"):
     """
     Construye dinamicamente un SELECT ... FROM <table> WHERE ... usando
     solo columnas permitidas (whitelist) y parametros bindeados (%s),
     por lo que es seguro ante SQL injection tanto en valores como en
     nombres de columna.
+    allowed_columns: whitelist que define el repositorio de cada entidad.
     select_columns: "*" o lista de columnas a devolver (para excluir
     columnas sensibles como password).
     """
-    allowed = FILTERABLE_COLUMNS.get(table, set())
     clauses = []
     params = []
 
     for key, value in filters.items():
-        if key not in allowed or value in (None, ""):
+        if key not in allowed_columns or value in (None, ""):
             continue
         # texto -> match parcial insensible a mayusculas (LIKE)
         # numerico / status / fechas -> match exacto

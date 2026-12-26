@@ -4,7 +4,7 @@
 -- Cada bloque es independiente. Reemplace los valores de ejemplo
 -- (marcados con <<...>>) por los que necesite probar en pgAdmin
 -- (Query Tool). Estos mismos queries son los que luego usa el API
--- de Python en api/db.py.
+-- de Python en api/repositories/.
 -- =========================================================
 
 SET search_path TO lyfter_car_rental, public;
