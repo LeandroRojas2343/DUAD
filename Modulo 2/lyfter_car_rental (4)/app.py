@@ -21,7 +21,7 @@ Endpoints:
 
 from flask import Flask, request, jsonify
 import psycopg2
-import db
+from repositories import cars_repository, rentals_repository, users_repository
 
 app = Flask(__name__)
 
@@ -32,6 +32,30 @@ VALID_RENTAL_STATUSES = {"active", "completed", "cancelled"}
 
 def error(message, status_code=400):
     return jsonify({"error": message}), status_code
+
+
+def is_valid_status(status, valid_statuses):
+    return isinstance(status, str) and status in valid_statuses
+
+
+def invalid_status(valid_statuses):
+    return error(f"status debe ser uno de: {sorted(valid_statuses)}")
+
+
+def close_rental(rental_id, new_status):
+    """Logica comun de /complete y /status para un alquiler."""
+    rental = rentals_repository.find_by_id(rental_id)
+    if not rental:
+        return error("Alquiler no existe", 404)
+    if rental["status"] != "active":
+        return error(f"El alquiler ya esta en estado '{rental['status']}'", 409)
+    if new_status == "active":
+        return error("El alquiler ya esta en estado 'active'", 409)
+
+    updated = rentals_repository.close(rental_id, new_status)
+    if not updated:
+        return error("El alquiler ya no esta activo", 409)
+    return jsonify(updated)
 
 
 # =====================================================================
@@ -46,16 +70,14 @@ def create_user():
     if missing:
         return error(f"Campos faltantes: {', '.join(missing)}")
 
+    status = data.get("status")
+    if status is not None and not is_valid_status(status, VALID_USER_STATUSES):
+        return invalid_status(VALID_USER_STATUSES)
+
     try:
-        row = db.run_query(
-            """
-            INSERT INTO users (full_name, email, username, password, birth_date, status)
-            VALUES (%s, %s, %s, %s, %s, COALESCE(%s, 'active'))
-            RETURNING user_id, full_name, email, username, birth_date, status, created_at
-            """,
-            (data["full_name"], data["email"], data["username"], data["password"],
-             data["birth_date"], data.get("status")),
-            fetch=True, fetch_one=True,
+        row = users_repository.create(
+            data["full_name"], data["email"], data["username"], data["password"],
+            data["birth_date"], status,
         )
         return jsonify(row), 201
     except psycopg2.errors.UniqueViolation:
@@ -72,15 +94,13 @@ def create_car():
     if missing:
         return error(f"Campos faltantes: {', '.join(missing)}")
 
+    status = data.get("status")
+    if status is not None and not is_valid_status(status, VALID_CAR_STATUSES):
+        return invalid_status(VALID_CAR_STATUSES)
+
     try:
-        row = db.run_query(
-            """
-            INSERT INTO cars (brand, model, manufacture_year, status)
-            VALUES (%s, %s, %s, COALESCE(%s, 'available'))
-            RETURNING *
-            """,
-            (data["brand"], data["model"], data["manufacture_year"], data.get("status")),
-            fetch=True, fetch_one=True,
+        row = cars_repository.create(
+            data["brand"], data["model"], data["manufacture_year"], status
         )
         return jsonify(row), 201
     except Exception as e:
@@ -95,28 +115,22 @@ def create_rental():
     if not user_id or not car_id:
         return error("Se requiere user_id y car_id")
 
-    user = db.run_query("SELECT status FROM users WHERE user_id = %s", (user_id,), fetch_one=True)
+    user = users_repository.find_by_id(user_id)
     if not user:
         return error("Usuario no existe", 404)
     if user["status"] in ("suspended", "delinquent"):
         return error(f"El usuario tiene estado '{user['status']}' y no puede alquilar", 409)
 
-    car = db.run_query("SELECT status FROM cars WHERE car_id = %s", (car_id,), fetch_one=True)
+    car = cars_repository.find_by_id(car_id)
     if not car:
         return error("Auto no existe", 404)
     if car["status"] != "available":
         return error(f"El auto no esta disponible (estado actual: {car['status']})", 409)
 
     try:
-        rental = db.run_query(
-            """
-            INSERT INTO rentals (user_id, car_id, status)
-            VALUES (%s, %s, 'active')
-            RETURNING *
-            """,
-            (user_id, car_id), fetch=True, fetch_one=True,
-        )
-        db.run_query("UPDATE cars SET status = 'rented' WHERE car_id = %s", (car_id,), fetch=False)
+        rental = rentals_repository.create(user_id, car_id)
+        if not rental:
+            return error("El auto ya no esta disponible", 409)
         return jsonify(rental), 201
     except Exception as e:
         return error(str(e), 500)
@@ -130,10 +144,10 @@ def create_rental():
 def update_car_status(car_id):
     data = request.get_json(force=True, silent=True) or {}
     new_status = data.get("status")
-    if new_status not in VALID_CAR_STATUSES:
-        return error(f"status debe ser uno de: {sorted(VALID_CAR_STATUSES)}")
+    if not is_valid_status(new_status, VALID_CAR_STATUSES):
+        return invalid_status(VALID_CAR_STATUSES)
 
-    car = db.run_query("SELECT * FROM cars WHERE car_id = %s", (car_id,), fetch_one=True)
+    car = cars_repository.find_by_id(car_id)
     if not car:
         return error("Auto no existe", 404)
 
@@ -141,26 +155,20 @@ def update_car_status(car_id):
     if new_status == "disabled" and car["status"] == "rented":
         return error("No se puede deshabilitar un auto que esta actualmente alquilado", 409)
 
-    row = db.run_query(
-        "UPDATE cars SET status = %s WHERE car_id = %s RETURNING *",
-        (new_status, car_id), fetch_one=True,
-    )
+    row = cars_repository.update_status(car_id, new_status)
     return jsonify(row)
 
 
 @app.route("/cars/<int:car_id>/disable", methods=["PATCH"])
 def disable_car(car_id):
     """Endpoint dedicado (Tarea 2, punto 7): deshabilita un auto del alquiler."""
-    car = db.run_query("SELECT * FROM cars WHERE car_id = %s", (car_id,), fetch_one=True)
+    car = cars_repository.find_by_id(car_id)
     if not car:
         return error("Auto no existe", 404)
     if car["status"] == "rented":
         return error("No se puede deshabilitar un auto que esta actualmente alquilado", 409)
 
-    row = db.run_query(
-        "UPDATE cars SET status = 'disabled' WHERE car_id = %s RETURNING *",
-        (car_id,), fetch_one=True,
-    )
+    row = cars_repository.update_status(car_id, "disabled")
     return jsonify(row)
 
 
@@ -168,13 +176,10 @@ def disable_car(car_id):
 def update_user_status(user_id):
     data = request.get_json(force=True, silent=True) or {}
     new_status = data.get("status")
-    if new_status not in VALID_USER_STATUSES:
-        return error(f"status debe ser uno de: {sorted(VALID_USER_STATUSES)}")
+    if not is_valid_status(new_status, VALID_USER_STATUSES):
+        return invalid_status(VALID_USER_STATUSES)
 
-    row = db.run_query(
-        "UPDATE users SET status = %s WHERE user_id = %s RETURNING *",
-        (new_status, user_id), fetch_one=True,
-    )
+    row = users_repository.update_status(user_id, new_status)
     if not row:
         return error("Usuario no existe", 404)
     return jsonify(row)
@@ -182,10 +187,7 @@ def update_user_status(user_id):
 
 @app.route("/users/<int:user_id>/flag-delinquent", methods=["PATCH"])
 def flag_user_delinquent(user_id):
-    row = db.run_query(
-        "UPDATE users SET status = 'delinquent' WHERE user_id = %s RETURNING *",
-        (user_id,), fetch_one=True,
-    )
+    row = users_repository.update_status(user_id, "delinquent")
     if not row:
         return error("Usuario no existe", 404)
     return jsonify(row)
@@ -194,42 +196,16 @@ def flag_user_delinquent(user_id):
 @app.route("/rentals/<int:rental_id>/complete", methods=["PATCH"])
 def complete_rental(rental_id):
     """Confirma la devolucion: auto -> available, alquiler -> completed + return_date."""
-    rental = db.run_query("SELECT * FROM rentals WHERE rental_id = %s", (rental_id,), fetch_one=True)
-    if not rental:
-        return error("Alquiler no existe", 404)
-    if rental["status"] != "active":
-        return error(f"El alquiler ya esta en estado '{rental['status']}'", 409)
-
-    updated_rental = db.run_query(
-        """
-        UPDATE rentals
-        SET status = 'completed', return_date = CURRENT_TIMESTAMP
-        WHERE rental_id = %s
-        RETURNING *
-        """,
-        (rental_id,), fetch_one=True,
-    )
-    db.run_query(
-        "UPDATE cars SET status = 'available' WHERE car_id = %s",
-        (rental["car_id"],), fetch=False,
-    )
-    return jsonify(updated_rental)
+    return close_rental(rental_id, "completed")
 
 
 @app.route("/rentals/<int:rental_id>/status", methods=["PATCH"])
 def update_rental_status(rental_id):
     data = request.get_json(force=True, silent=True) or {}
     new_status = data.get("status")
-    if new_status not in VALID_RENTAL_STATUSES:
-        return error(f"status debe ser uno de: {sorted(VALID_RENTAL_STATUSES)}")
-
-    row = db.run_query(
-        "UPDATE rentals SET status = %s WHERE rental_id = %s RETURNING *",
-        (new_status, rental_id), fetch_one=True,
-    )
-    if not row:
-        return error("Alquiler no existe", 404)
-    return jsonify(row)
+    if not is_valid_status(new_status, VALID_RENTAL_STATUSES):
+        return invalid_status(VALID_RENTAL_STATUSES)
+    return close_rental(rental_id, new_status)
 
 
 # =====================================================================
@@ -238,38 +214,27 @@ def update_rental_status(rental_id):
 
 @app.route("/users", methods=["GET"])
 def list_users():
-    safe_columns = ["user_id", "full_name", "email", "username", "birth_date", "status", "created_at"]
-    query, params = db.build_filtered_select(
-        "users", request.args.to_dict(), order_by="user_id", select_columns=safe_columns
-    )
-    rows = db.run_query(query, params)
-    return jsonify(rows)
+    return jsonify(users_repository.list_filtered(request.args.to_dict()))
 
 
 @app.route("/cars", methods=["GET"])
 def list_cars():
-    query, params = db.build_filtered_select("cars", request.args.to_dict(), order_by="car_id")
-    rows = db.run_query(query, params)
-    return jsonify(rows)
+    return jsonify(cars_repository.list_filtered(request.args.to_dict()))
 
 
 @app.route("/rentals", methods=["GET"])
 def list_rentals():
-    query, params = db.build_filtered_select("rentals", request.args.to_dict(), order_by="rental_id")
-    rows = db.run_query(query, params)
-    return jsonify(rows)
+    return jsonify(rentals_repository.list_filtered(request.args.to_dict()))
 
 
 @app.route("/cars/rented", methods=["GET"])
 def list_rented_cars():
-    rows = db.run_query("SELECT * FROM cars WHERE status = 'rented' ORDER BY car_id")
-    return jsonify(rows)
+    return jsonify(cars_repository.list_by_status("rented"))
 
 
 @app.route("/cars/available", methods=["GET"])
 def list_available_cars():
-    rows = db.run_query("SELECT * FROM cars WHERE status = 'available' ORDER BY car_id")
-    return jsonify(rows)
+    return jsonify(cars_repository.list_by_status("available"))
 
 
 @app.route("/health", methods=["GET"])
